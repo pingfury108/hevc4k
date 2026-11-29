@@ -1,0 +1,17 @@
+[package]
+name = "hevc4k-mft"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "hevcdecoder"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+hevc4k-core = { path = "../core" }
+hevc4k-decoder = { path = "../decoder" }
+hevc4k-ffmpeg = { path = "../ffmpeg" }
+thiserror = { workspace = true }
+windows = { workspace = true }
+windows-core = "0.62"

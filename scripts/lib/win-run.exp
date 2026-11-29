@@ -1,0 +1,20 @@
+#!/usr/bin/expect -f
+# 在 Windows 测试机上执行 PowerShell（命令用 base64 传入，绕开引号地狱）
+set timeout 600
+if {[info exists env(WIN_TIMEOUT)]} { set timeout $env(WIN_TIMEOUT) }
+set host $env(WIN_HOST)
+set pass $env(WIN_PASS)
+set enc $env(WIN_CMD_B64)
+
+spawn ssh -o PreferredAuthentications=password -o PubkeyAuthentication=no \
+    -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null $host \
+    "powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand $enc"
+
+expect {
+    -re "(?i)password:" { send "$pass\r"; exp_continue }
+    -re "(?i)are you sure you want to continue" { send "yes\r"; exp_continue }
+    eof {}
+    timeout { puts "(win) 超时"; exit 2 }
+}
+catch wait result
+exit [lindex $result 3]

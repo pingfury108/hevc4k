@@ -1,0 +1,19 @@
+#!/usr/bin/expect -f
+# 上传文件/目录到 Windows 测试机
+set timeout 900
+set host $env(WIN_HOST)
+set pass $env(WIN_PASS)
+
+spawn scp -r -o PreferredAuthentications=password -o PubkeyAuthentication=no \
+    -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+    $env(WIN_SRC) $host:$env(WIN_DST)
+
+expect {
+    -re "(?i)password:" { send "$pass\r"; exp_continue }
+    -re "(?i)are you sure you want to continue" { send "yes\r"; exp_continue }
+    eof {}
+    timeout { puts "(win) 上传超时"; exit 2 }
+}
+catch wait result
+if {[llength $result] < 4} { exit 1 }
+exit [lindex $result 3]

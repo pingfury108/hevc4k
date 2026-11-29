@@ -1,0 +1,9 @@
+[package]
+name = "hevc4k-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# 纯逻辑（无 Windows 依赖）：NAL 归一化、媒体类型参数推导等。
+# 这样单元测试能在 Linux/macOS 上跑，不必上 Windows。
+[dependencies]

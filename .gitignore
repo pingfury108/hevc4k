@@ -1,0 +1,9 @@
+target/
+dist/
+vendor/
+*.log
+.DS_Store
+scripts/.win.env
+tests/fixtures/
+installer/out/
+installer/sample/

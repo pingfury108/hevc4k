@@ -1,0 +1,10 @@
+[package]
+name = "hevc4k-decoder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+hevc4k-ffmpeg = { path = "../ffmpeg" }
+thiserror = { workspace = true }
+windows = { workspace = true }

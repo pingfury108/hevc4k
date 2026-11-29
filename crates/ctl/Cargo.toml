@@ -1,0 +1,16 @@
+[package]
+name = "hevc4kctl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "hevc4kctl"
+path = "src/main.rs"
+
+[dependencies]
+hevcdecoder = { package = "hevc4k-mft", path = "../mft" }
+hevc4k-decoder = { path = "../decoder" }
+hevc4k-ffmpeg = { path = "../ffmpeg" }
+windows = { workspace = true }
+thiserror = { workspace = true }

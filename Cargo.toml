@@ -1,0 +1,46 @@
+[workspace]
+resolver = "2"
+members = ["crates/core", "crates/ffmpeg", "crates/decoder", "crates/mft", "crates/ctl"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+rust-version = "1.85"
+
+[workspace.dependencies]
+libloading = "0.9"
+thiserror = "2"
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_Ole",
+  "Win32_System_Variant",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Threading",
+  "Win32_System_Memory",
+  "Win32_System_Kernel",
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_Registry",
+  "Win32_System_SystemInformation",
+  "Win32_Media_MediaFoundation",
+  "Win32_Media_KernelStreaming",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D9",
+  "Win32_Graphics_Direct3D10",
+  "Win32_Graphics_Direct3D11",
+  "Win32_Graphics_Dxgi",
+  "Win32_Graphics_Dxgi_Common",
+] }
+
+# cdylib 里跨 FFI 展开 panic 是未定义行为，统一 abort
+[profile.release]
+panic = "abort"
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+[profile.dev]
+panic = "abort"
