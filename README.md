@@ -1,5 +1,7 @@
 # HEVC4K
 
+![build-installer](https://github.com/pingfury108/hevc4k/actions/workflows/build-installer.yml/badge.svg)
+
 给 Windows 补一个**系统级**的 HEVC 解码器：装一次，任何走 Media Foundation 的程序
 （电影和电视、照片、以及你自己基于 `MFCreateSourceReader` 的应用）都能播 4K HEVC，
 不需要买商店里的「HEVC 视频扩展」。
@@ -62,6 +64,11 @@ FFmpeg 源码与构建产物放在项目外的缓存目录（默认 `~/.cache/he
 ```powershell
 iscc installer\hevc4k.iss          # 产出 installer\out\hevc4k-setup-0.1.0.exe
 ```
+
+### GitHub Actions
+
+`.github/workflows/build-installer.yml` 在 push / PR 上构建 x64、x86 与自检样片，
+再在 Windows runner 上用 Inno Setup 生成安装包。打 `v*` tag 时，安装包会自动附加到 GitHub Release。
 
 ## 在 Windows 上验证
 

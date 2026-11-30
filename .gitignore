@@ -7,3 +7,5 @@ scripts/.win.env
 tests/fixtures/
 installer/out/
 installer/sample/
+.cache/
+pi-session-*.html

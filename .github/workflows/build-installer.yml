@@ -1,0 +1,131 @@
+name: build-installer
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-installer-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FFMPEG_VERSION: "9.1"
+  CARGO_TERM_COLOR: always
+  HEVC4K_FFMPEG_CACHE: ${{ github.workspace }}/.cache/hevc4k-ffmpeg
+  HEVC4K_FFMPEG_SRC: ${{ runner.temp }}/ffmpeg-src
+
+jobs:
+  build:
+    name: Build Windows binaries
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-mingw-w64-x86-64 \
+            gcc-mingw-w64-i686 \
+            nasm \
+            ffmpeg \
+            xz-utils
+          rustup target add x86_64-pc-windows-gnu i686-pc-windows-gnu
+
+      - name: Cache minimal FFmpeg
+        uses: actions/cache@v4
+        with:
+          path: .cache/hevc4k-ffmpeg
+          key: ffmpeg-${{ env.FFMPEG_VERSION }}-${{ runner.os }}-${{ hashFiles('scripts/build-ffmpeg-min.sh') }}
+
+      - name: Build minimal FFmpeg
+        run: |
+          for arch in x64 x86; do
+            out="$HEVC4K_FFMPEG_CACHE/$FFMPEG_VERSION-$arch-min/bin/avcodec-63.dll"
+            if [ -f "$out" ]; then
+              echo "cached: $out"
+            else
+              ./scripts/build-ffmpeg-min.sh "$arch"
+            fi
+          done
+
+      - name: Build Rust binaries
+        run: ./scripts/build.sh
+
+      - name: Generate installer self-test sample
+        run: |
+          mkdir -p installer/sample
+          ffmpeg -hide_banner -loglevel error -y \
+            -f lavfi -i testsrc2=size=1920x1080:rate=30 -t 3 \
+            -c:v libx265 -preset ultrafast \
+            -x265-params "keyint=30:log-level=error" \
+            -pix_fmt yuv420p \
+            installer/sample/sample1080p.mp4
+
+      - name: Upload Windows build
+        uses: actions/upload-artifact@v4
+        with:
+          name: hevc4k-dist
+          path: |
+            dist
+            installer/sample/sample1080p.mp4
+          if-no-files-found: error
+
+  installer:
+    name: Build installer
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Windows build
+        uses: actions/download-artifact@v4
+        with:
+          name: hevc4k-dist
+          path: .
+
+      - name: Install Inno Setup
+        run: choco install innosetup --no-progress -y
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $iscc = (Get-Command iscc.exe -ErrorAction SilentlyContinue).Source
+          if (-not $iscc) {
+            $iscc = Get-ChildItem @(
+              "${env:ProgramFiles(x86)}\Inno Setup*\ISCC.exe",
+              "$env:ProgramFiles\Inno Setup*\ISCC.exe"
+            ) -ErrorAction SilentlyContinue | Select-Object -First 1
+          }
+          if (-not $iscc) { throw "ISCC.exe not found" }
+          $iscc = if ($iscc -is [System.IO.FileInfo]) { $iscc.FullName } else { $iscc }
+
+          $version = if ($env:GITHUB_REF -like "refs/tags/v*") {
+            $env:GITHUB_REF.Substring(11)
+          } else {
+            $manifest = Get-Content Cargo.toml -Raw
+            $match = [regex]::Match($manifest, '(?m)^version = "([^"]+)"')
+            if ($match.Success) { $match.Groups[1].Value } else { "0.1.0" }
+          }
+
+          & $iscc "/DAppVersion=$version" "installer\hevc4k.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: hevc4k-setup
+          path: installer/out/*.exe
+          if-no-files-found: error
+
+      - name: Attach installer to release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: installer/out/*.exe

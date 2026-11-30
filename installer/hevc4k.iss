@@ -6,7 +6,9 @@
 ; 默认每用户安装（不弹 UAC），也允许用户选"为所有用户安装"。
 
 #define AppName "HEVC4K"
-#define AppVersion "0.1.0"
+#ifndef AppVersion
+  #define AppVersion "0.1.0"
+#endif
 #define Ctl "hevc4kctl.exe"
 
 [Setup]
