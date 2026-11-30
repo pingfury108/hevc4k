@@ -18,7 +18,7 @@ env:
   FFMPEG_VERSION: "9.1"
   CARGO_TERM_COLOR: always
   HEVC4K_FFMPEG_CACHE: ${{ github.workspace }}/.cache/hevc4k-ffmpeg
-  HEVC4K_FFMPEG_SRC: ${{ runner.temp }}/ffmpeg-src
+  HEVC4K_FFMPEG_SRC: ${{ github.workspace }}/.cache/ffmpeg-src
 
 jobs:
   build:
