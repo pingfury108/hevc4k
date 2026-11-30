@@ -149,6 +149,19 @@ pub struct AVD3D11VADeviceContext {
     pub misc_flags: u32,
 }
 
+/// 从 MF 共享设备拿 `ID3D11DeviceContext`（FFmpeg 的锁保护的就是它）
+pub unsafe fn get_immediate_context(device: *mut c_void) -> Option<*mut c_void> {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Direct3D11::ID3D11Device;
+
+    if device.is_null() {
+        return None;
+    }
+    let device = unsafe { ID3D11Device::from_raw_borrowed(&device) }?;
+    let context = unsafe { device.GetImmediateContext() }.ok()?;
+    Some(context.into_raw() as *mut c_void)
+}
+
 // AVColorSpace
 pub const AVCOL_SPC_BT709: c_int = 1;
 pub const AVCOL_SPC_UNSPECIFIED: c_int = 2;

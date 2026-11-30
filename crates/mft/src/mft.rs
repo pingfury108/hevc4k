@@ -177,7 +177,12 @@ fn ensure_backend(st: &mut State) -> WinResult<()> {
             api
         }
     };
-    let (device, lock, keep) = if st.force_cpu {
+    // 默认不让 FFmpeg 直接使用 MF 的 D3D11 设备：在 NVIDIA 驱动上，两边共用
+    // immediate context 会在第 3 帧左右崩在用户态驱动里。改为 FFmpeg 自建
+    // D3D11VA 设备硬解，再下载到内存、上传到 MF 纹理；这是稳定路径。
+    // 如需做零拷贝实验，可设 HEVC4K_SHARED_HW=1。
+    let shared_hw = std::env::var_os("HEVC4K_SHARED_HW").is_some();
+    let (device, lock, keep) = if st.force_cpu || !shared_hw {
         (None, None, None)
     } else {
         match st.hw.as_ref() {
@@ -330,14 +335,11 @@ fn make_sample(st: &mut State, frame: Frame) -> WinResult<IMFSample> {
             if let Some(hw) = st.hw.clone() {
                 match upload_texture(&hw, &meta, &data) {
                     Ok(texture) => {
-                        let buffer: IMFMediaBuffer = crate::dxgi::DxgiFrameBuffer::new(
-                            texture,
-                            0,
-                            meta.width,
-                            meta.height,
-                            None,
-                        )
-                        .into();
+                        // 纹理由我们自己持有，交给 MF 的 DXGI buffer 即可；
+                        // 不把简单上传路径也塞进自定义 buffer。
+                        let buffer = unsafe {
+                            MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &texture, 0, false)
+                        }?;
                         unsafe { sample.AddBuffer(&buffer)? };
                     }
                     Err(e) => {

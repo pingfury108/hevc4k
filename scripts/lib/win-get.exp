@@ -1,0 +1,18 @@
+#!/usr/bin/expect -f
+# 从 Windows 测试机下载文件
+set timeout 600
+set host $env(WIN_HOST)
+set pass $env(WIN_PASS)
+
+spawn scp -o PreferredAuthentications=password -o PubkeyAuthentication=no \
+    -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+    $host:$env(WIN_SRC) $env(WIN_DST)
+
+expect {
+    -re "(?i)password:" { send "$pass\r"; exp_continue }
+    -re "(?i)are you sure you want to continue" { send "yes\r"; exp_continue }
+    eof {}
+    timeout { puts "(win) 下载超时"; exit 2 }
+}
+catch wait result
+exit [lindex $result 3]

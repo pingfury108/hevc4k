@@ -212,11 +212,14 @@ impl Decoder {
         if d3d11.is_null() {
             return Err(DecodeError::HwDevice(-5));
         }
+        let context =
+            unsafe { crate::layout::get_immediate_context(device) }.ok_or(DecodeError::HwDevice(-7))?;
         crate::hlog!(
-            "hw dev_ctx type={} hwctx={d3d11:p} device_in={device:p}",
+            "hw dev_ctx type={} hwctx={d3d11:p} device_in={device:p} context_in={context:p}",
             unsafe { (*dev_ctx).type_ }
         );
         unsafe { (*d3d11).device = device };
+        unsafe { (*d3d11).device_context = context };
         // 纹理要能被 MF 的视频处理器直接采样：仅 BIND_DECODER 不够，
         // 但 BindFlags 组合不当会让 FFmpeg 的 hwaccel 初始化失败，
         // 可用 HEVC4K_BIND=decoder|shader|full 调试。
