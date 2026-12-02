@@ -62,7 +62,7 @@ FFmpeg 源码与构建产物放在项目外的缓存目录（默认 `~/.cache/he
 需要 Inno Setup 6/7 的 `ISCC.exe`（只支持 Windows）：
 
 ```powershell
-iscc installer\hevc4k.iss          # 产出 installer\out\hevc4k-setup-0.1.0.exe
+iscc installer\hevc4k.iss          # 产出 installer\out\hevc4k-setup-0.2.0.exe
 ```
 
 ### GitHub Actions

@@ -4,11 +4,11 @@ version = 4
 
 [[package]]
 name = "hevc4k-core"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "hevc4k-decoder"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hevc4k-ffmpeg",
  "thiserror",
@@ -17,7 +17,7 @@ dependencies = [
 
 [[package]]
 name = "hevc4k-ffmpeg"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "thiserror",
  "windows",
@@ -25,7 +25,7 @@ dependencies = [
 
 [[package]]
 name = "hevc4k-mft"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hevc4k-core",
  "hevc4k-decoder",
@@ -37,7 +37,7 @@ dependencies = [
 
 [[package]]
 name = "hevc4kctl"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hevc4k-decoder",
  "hevc4k-ffmpeg",

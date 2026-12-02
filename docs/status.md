@@ -171,7 +171,7 @@
 
 ```powershell
 # 安装（每用户，静默）
-.\hevc4k-setup-0.1.0.exe /VERYSILENT
+.\hevc4k-setup-0.2.0.exe /VERYSILENT
 cd $env:LOCALAPPDATA\Programs\HEVC4K
 .\hevc4kctl.exe probe                    # 1 个
 .\hevc4kctl.exe selftest                 # 43 通过
