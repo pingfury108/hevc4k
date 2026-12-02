@@ -8,6 +8,7 @@
 mod selftest;
 
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use hevcdecoder::{guids, mf_shutdown, mf_startup, probe, registry, types};
 use windows::core::{HSTRING, Interface, PCWSTR, GUID};
@@ -95,7 +96,7 @@ fn usage() {
          \x20 status               本组件注册状态\n\
          \x20 register [--machine] [--dll <path>] [--force]\n\
          \x20 unregister [--machine|--user]   注销（默认两边都清）\n\
-         \x20 verify <file> [--frames N] [--cpu] [--hw] [--p010] [--seek N]\n\
+         \x20 verify <file|url> [--frames N] [--cpu] [--hw] [--p010] [--seek N] [--position S]\n\
          \x20 selftest             跑一遍协议合规断言（需已注册）\n\
          \x20 ffmpeg [--dir <path>]  FFmpeg 加载与 ABI 偏移自检\n",
         guids::VERSION
@@ -305,7 +306,8 @@ fn verify_cmd(rest: &[String]) -> i32 {
         return 2;
     };
     let path = Path::new(file);
-    if !path.is_file() {
+    let is_url = file.starts_with("http://") || file.starts_with("https://");
+    if !is_url && !path.is_file() {
         eprintln!("文件不存在: {file}");
         return 2;
     }
@@ -324,12 +326,25 @@ fn verify_cmd(rest: &[String]) -> i32 {
         .and_then(|i| rest.get(i + 1))
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
+    let position: Option<f64> = rest
+        .iter()
+        .position(|s| s == "--position")
+        .and_then(|i| rest.get(i + 1))
+        .and_then(|s| s.parse().ok());
 
     // 打开诊断日志，稍后打印尾巴看用了哪个后端
     std::env::set_var("HEVC4K_LOG", "1");
     hevc4kdecoder_log_banner();
 
-    match run_verify(path, max_frames, force_cpu, hardware, want_p010, seeks) {
+    match run_verify(
+        path,
+        max_frames,
+        force_cpu,
+        hardware,
+        want_p010,
+        seeks,
+        position,
+    ) {
         Ok(()) => {
             println!("\n--- 解码日志 ---");
             for l in log_tail(25) {
@@ -420,6 +435,7 @@ fn run_verify(
     hardware: bool,
     want_p010: bool,
     seeks: usize,
+    position: Option<f64>,
 ) -> Result<(), String> {
     // 强制软解时通过环境变量让 MFT 不接受 D3D 设备
     if force_cpu {
@@ -497,6 +513,18 @@ fn run_verify(
     let mut first_ts = None;
     let mut last_ts = 0i64;
     let mut seek_ok = 0usize;
+    let position_start = if let Some(secs) = position {
+        let pos = (secs * 10_000_000.0).round() as i64;
+        let var = propvariant_i8(pos);
+        let start = Instant::now();
+        unsafe { reader.SetCurrentPosition(&GUID::zeroed(), &var) }
+            .map_err(|e| format!("定位到 {secs}s 失败: {e}"))?;
+        println!("定位到 {secs}s，等待首帧...");
+        Some((secs, pos, start))
+    } else {
+        None
+    };
+    let mut position_hit = position_start.is_none();
 
     // DoD：任意位置 seek N 次都能继续出帧
     for i in 0..seeks {
@@ -546,6 +574,18 @@ fn run_verify(
             return Err("ReadSample 报错".into());
         }
         if let Some(s) = sample {
+            if let Some((secs, target_ts, start)) = position_start {
+                if !position_hit {
+                    if ts < target_ts {
+                        continue;
+                    }
+                    position_hit = true;
+                    println!(
+                        "定位 {secs}s 目标帧耗时: {}ms",
+                        start.elapsed().as_millis()
+                    );
+                }
+            }
             let len = unsafe { s.GetBufferByIndex(0) }
                 .and_then(|b| unsafe { b.GetCurrentLength() })
                 .unwrap_or(0);
@@ -562,6 +602,11 @@ fn run_verify(
     }
 
     println!("解出 {frames} 帧");
+    if let Some((secs, _, _)) = position_start {
+        if !position_hit {
+            return Err(format!("定位 {secs}s 后没有读到目标帧"));
+        }
+    }
     if seeks > 0 {
         println!("seek {seeks} 次，成功出帧 {seek_ok} 次");
         if seek_ok < seeks {

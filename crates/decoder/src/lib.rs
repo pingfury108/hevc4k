@@ -98,6 +98,10 @@ pub trait DecoderBackend: Send {
     fn flush(&mut self);
     /// `ICodecAPI::CODECAPI_AVDecNumWorkerThreads`
     fn set_threads(&mut self, n: u32);
+    /// 预卷：pts 小于该值的输出帧只解码、不下载/重排/上传
+    fn set_drop_before(&mut self, _pts: Option<i64>) {}
+    /// 预卷：让解码器跳过非参考帧（参考帧仍然解码）
+    fn set_skip_nonref(&mut self, _skip: bool) {}
     /// 诊断描述（probe/verify 打印用）
     fn describe(&self) -> String;
 }

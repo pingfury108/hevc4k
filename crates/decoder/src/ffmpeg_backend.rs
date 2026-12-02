@@ -2,6 +2,7 @@
 
 use std::ffi::c_void;
 use std::sync::Arc;
+use std::time::Instant;
 
 use hevc4k_ffmpeg::decode::FrameHold;
 use hevc4k_ffmpeg::layout::{AVBufferRef, AVFrame, AVHWFramesContext};
@@ -26,6 +27,12 @@ pub struct FfmpegBackend {
     kind: BackendKind,
     pix: PixFmts,
     threads: u32,
+    /// 预卷目标：pts 小于它的帧只解码，不下载/重排/上传
+    drop_before: Option<i64>,
+    skip_nonref: bool,
+    preroll_dropped: u64,
+    perf: bool,
+    hw_logged: u64,
 }
 
 /// 共享 D3D11 设备时的锁回调（由 MFT 提供 `LockDevice`/`UnlockDevice`）
@@ -80,6 +87,11 @@ impl FfmpegBackend {
             kind,
             pix,
             threads,
+            drop_before: None,
+            skip_nonref: false,
+            preroll_dropped: 0,
+            perf: std::env::var_os("HEVC4K_PERF").is_some(),
+            hw_logged: 0,
         })
     }
 
@@ -102,20 +114,23 @@ impl FfmpegBackend {
 
     /// D3D11 帧：`data[0]` 是纹理指针，`data[1]` 是数组切片下标。
     /// 8/10bit 由 `hw_frames_ctx->sw_format` 决定。
-    fn d3d11_frame(&self, hold: FrameHold, pts: i64) -> Result<Frame, Error> {
+    fn d3d11_frame(&mut self, hold: FrameHold, pts: i64) -> Result<Frame, Error> {
         let f = hold.view();
         let mut meta = Self::meta(f)?;
         let sw_format = unsafe { hw_sw_format(f) };
-        hevc4k_ffmpeg::hlog!(
-            "hw frame: fmt={} w={} h={} hw_frames_ctx={:p} sw_format={} tex={:p} slice={}",
-            f.format,
-            f.width,
-            f.height,
-            f.hw_frames_ctx,
-            sw_format,
-            f.data[0],
-            f.data[1] as usize
-        );
+        if self.hw_logged < 3 {
+            self.hw_logged += 1;
+            hevc4k_ffmpeg::hlog!(
+                "hw frame: fmt={} w={} h={} hw_frames_ctx={:p} sw_format={} tex={:p} slice={}",
+                f.format,
+                f.width,
+                f.height,
+                f.hw_frames_ctx,
+                sw_format,
+                f.data[0],
+                f.data[1] as usize
+            );
+        }
         meta.p010 = sw_format == self.pix.p010le || sw_format == self.pix.yuv420p10le;
         let texture = f.data[0] as *mut c_void;
         if texture.is_null() {
@@ -272,46 +287,75 @@ impl DecoderBackend for FfmpegBackend {
     }
 
     fn receive(&mut self) -> Result<Option<Frame>, Error> {
-        let hold = FrameHold::alloc(self.api.clone(), Some(self.dec.clone()))
-            .ok_or_else(|| Error::Receive("av_frame_alloc 失败".into()))?;
-        let (fmt, pts, download) = {
-            let mut dec = self.dec.lock().unwrap_or_else(|e| e.into_inner());
-            match dec
-                .receive(hold.frame)
-                .map_err(|e| Error::Receive(e.to_string()))?
-            {
-                Recv::Frame => (hold.view().format, hold.view().pts, dec.download),
-                Recv::NeedMoreInput | Recv::Eof => return Ok(None),
-            }
-        };
-
-        let is_sw = fmt == self.pix.yuv420p
-            || fmt == self.pix.yuv420p10le
-            || fmt == self.pix.nv12
-            || fmt == self.pix.p010le;
-
-        if download && !is_sw {
-            // 自建设备解出的帧：先下载到内存，再走 CPU 路径
-            let cpu = FrameHold::alloc(self.api.clone(), Some(self.dec.clone()))
+        loop {
+            let hold = FrameHold::alloc(self.api.clone(), Some(self.dec.clone()))
                 .ok_or_else(|| Error::Receive("av_frame_alloc 失败".into()))?;
-            {
+            let (fmt, pts, download) = {
                 let mut dec = self.dec.lock().unwrap_or_else(|e| e.into_inner());
-                dec.transfer(hold.frame, cpu.frame)
-                    .map_err(|e| Error::Receive(e.to_string()))?;
-            }
-            drop(hold);
-            return self.cpu_frame(cpu, pts).map(Some);
-        }
+                match dec
+                    .receive(hold.frame)
+                    .map_err(|e| Error::Receive(e.to_string()))?
+                {
+                    Recv::Frame => (hold.view().format, hold.view().pts, dec.download),
+                    Recv::NeedMoreInput | Recv::Eof => return Ok(None),
+                }
+            };
 
-        if fmt == self.pix.d3d11 && self.kind == BackendKind::D3d11Va {
-            self.d3d11_frame(hold, pts).map(Some)
-        } else {
-            self.cpu_frame(hold, pts).map(Some)
+            if let Some(before) = self.drop_before {
+                if pts >= 0 && pts < before {
+                    // 参考帧的像素已经由 FFmpeg 解码并留在 DPB 里；这里只丢掉
+                    // 不需要显示的 AVFrame，避免一次 GPU→CPU→GPU 搬运。
+                    self.preroll_dropped += 1;
+                    if self.preroll_dropped <= 3 || self.preroll_dropped % 30 == 0 {
+                        hevc4k_ffmpeg::hlog!(
+                            "预卷丢帧 pts={pts} < {before}，累计={}",
+                            self.preroll_dropped
+                        );
+                    }
+                    drop(hold);
+                    continue;
+                }
+            }
+
+            let is_sw = fmt == self.pix.yuv420p
+                || fmt == self.pix.yuv420p10le
+                || fmt == self.pix.nv12
+                || fmt == self.pix.p010le;
+
+            if download && !is_sw {
+                // 自建设备解出的帧：先下载到内存，再走 CPU 路径
+                let cpu = FrameHold::alloc(self.api.clone(), Some(self.dec.clone()))
+                    .ok_or_else(|| Error::Receive("av_frame_alloc 失败".into()))?;
+                let t0 = Instant::now();
+                {
+                    let mut dec = self.dec.lock().unwrap_or_else(|e| e.into_inner());
+                    dec.transfer(hold.frame, cpu.frame)
+                        .map_err(|e| Error::Receive(e.to_string()))?;
+                }
+                let transfer_us = t0.elapsed().as_micros();
+                drop(hold);
+                let t1 = Instant::now();
+                let frame = self.cpu_frame(cpu, pts);
+                if self.perf {
+                    hevc4k_ffmpeg::hlog!(
+                        "perf backend pts={pts} transfer={transfer_us}us repack={}us",
+                        t1.elapsed().as_micros()
+                    );
+                }
+                return frame.map(Some);
+            }
+
+            if fmt == self.pix.d3d11 && self.kind == BackendKind::D3d11Va {
+                return self.d3d11_frame(hold, pts).map(Some);
+            } else {
+                return self.cpu_frame(hold, pts).map(Some);
+            }
         }
     }
 
     fn flush(&mut self) {
         self.dec.lock().unwrap_or_else(|e| e.into_inner()).flush();
+        self.preroll_dropped = 0;
     }
 
     fn set_threads(&mut self, n: u32) {
@@ -320,6 +364,24 @@ impl DecoderBackend for FfmpegBackend {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .set_threads(n);
+    }
+
+    fn set_drop_before(&mut self, pts: Option<i64>) {
+        self.drop_before = pts;
+        self.preroll_dropped = 0;
+        hevc4k_ffmpeg::hlog!("预卷目标 pts_drop_before={pts:?}");
+    }
+
+    fn set_skip_nonref(&mut self, skip: bool) {
+        if self.skip_nonref == skip {
+            return;
+        }
+        self.skip_nonref = skip;
+        self.dec
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_skip_frame(skip);
+        hevc4k_ffmpeg::hlog!("预卷 skip_nonref={skip}");
     }
 
     fn describe(&self) -> String {

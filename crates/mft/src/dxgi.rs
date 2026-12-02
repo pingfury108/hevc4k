@@ -28,6 +28,54 @@ pub struct DxgiFrameBuffer {
 unsafe impl Send for DxgiFrameBuffer {}
 unsafe impl Sync for DxgiFrameBuffer {}
 
+/// 只用来把 AVFrame 的生命周期挂到 `IMFSample` 上。
+///
+/// 共享 MF 设备解码时，纹理来自 FFmpeg 的帧池；MF 释放样本之前不能回收。
+/// 标准 `MFCreateDXGISurfaceBuffer` 不持有 AVFrame，所以把它作为一个
+/// `IUnknown` 属性挂在样本上。
+#[implement(IMFMediaBuffer)]
+pub struct FrameKeepAlive {
+    _hold: FrameHold,
+}
+
+unsafe impl Send for FrameKeepAlive {}
+unsafe impl Sync for FrameKeepAlive {}
+
+impl FrameKeepAlive {
+    pub fn new(hold: FrameHold) -> windows::core::IUnknown {
+        let obj: IMFMediaBuffer = FrameKeepAlive { _hold: hold }.into();
+        obj.cast::<windows::core::IUnknown>()
+            .expect("IMFMediaBuffer → IUnknown")
+    }
+}
+
+impl IMFMediaBuffer_Impl for FrameKeepAlive_Impl {
+    fn Lock(
+        &self,
+        _ppbbuffer: *mut *mut u8,
+        _pcbmaxlength: *mut u32,
+        _pcbcurrentlength: *mut u32,
+    ) -> WinResult<()> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn Unlock(&self) -> WinResult<()> {
+        Ok(())
+    }
+
+    fn GetCurrentLength(&self) -> WinResult<u32> {
+        Ok(0)
+    }
+
+    fn SetCurrentLength(&self, _cbcurrentlength: u32) -> WinResult<()> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn GetMaxLength(&self) -> WinResult<u32> {
+        Ok(0)
+    }
+}
+
 impl DxgiFrameBuffer {
     pub fn new(
         texture: ID3D11Texture2D,

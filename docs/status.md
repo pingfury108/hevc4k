@@ -194,3 +194,40 @@ offsets hw_device_ctx=560 anchors=7
 hw frame: fmt=171 w=3840 h=2160 sw_format=158 tex=... slice=19
 输出类型: size=Some((3840, 2160)) stride=Some(7680) matrix=Some(4) range=Some(2) primaries=Some(9) transfer=Some(15)
 ```
+
+## 5. 4K resume 首帧优化（2026-12）
+
+问题：WebDAV 4K HEVC（3840×2160@25，2690s）拖到 1887s，首帧要 5～7 秒。
+
+定位：
+
+- MediaEngine seek 只发 `MFT_MESSAGE_COMMAND_FLUSH`，**不调用** `SetOutputBounds`，
+  也不调用 `IMFQualityAdvise`；解码器拿不到目标时间。
+- 首个输入包是目标前的关键帧 1882.24s，到 1887s 还要解码 119 帧，渲染器再把这
+  119 帧丢掉。
+- 默认后端是 FFmpeg 自建 D3D11VA → `av_hwframe_transfer_data` 下载 → CPU 重排
+  → `CreateTexture2D` 上传；4K NV12 每帧约 27～38ms（download 15～25ms，
+  repack 6～8ms，upload 5ms）。
+
+修复：
+
+1. 64 位默认共享 MF 的 D3D11 设备，解码纹理不出显存；`HEVC4K_SHARED_HW=0`
+   退回“自建设备 + 下载/上传”兼容路径。
+2. 共享路径改用 MF 标准 `MFCreateDXGISurfaceBuffer(…, slice, …)`，并用样本的
+   私有 `IUnknown` 属性托管 AVFrame 生命周期。旧的自写 `IMFDXGIBuffer` 在
+   NVIDIA 上约 120 帧后会 `0xC0000005`，这次一并修掉。
+3. `SetOutputBounds` → 预卷：目标前 1 秒开 `AVDISCARD_NONREF`，目标前的输出帧
+   直接丢；会调用该接口的管线（SourceReader/部分播放器）可进一步省解码。
+4. 诊断：日志带 epoch ms；`HEVC4K_SEEK_TRACE=1` 记录 seek 后前 200 帧；
+   `HEVC4K_PERF=1` 记录下载/重排/上传耗时。
+
+同一台 GTX 1050 Ti、同一 WebDAV 文件、同一 1887s 目标：
+
+| 路径 | 修复前 | 修复后 |
+|---|---|---|
+| SourceReader `verify --position 1887` | 4225ms | **696ms** |
+| MediaEngine（NSH 自研播放器） | 4365ms | **641ms** |
+
+- 连续播放 60 秒稳定；连续 seek 99 次无崩溃；1080p / 10bit HDR 也能正常解。
+- x86 的 FFmpeg `ctx->hw_device_ctx` 偏移自检仍失败，32 位继续走自建设备/软解；
+  零拷贝只在 x64 默认开启。

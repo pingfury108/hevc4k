@@ -7,6 +7,7 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
 
 use hevc4k_decoder::{ColorInfo, DecoderBackend, FfmpegBackend, Frame, FrameData, FrameMeta};
 use hevc4k_ffmpeg::Ffmpeg;
@@ -32,8 +33,14 @@ const MAX_DRAIN_PER_CALL: usize = 8;
 /// 攒包上限：超过就硬送，防止只有参数集时无限攒
 const MAX_PENDING: usize = 4 * 1024 * 1024;
 
+/// 挂在输出样本上的私有属性：值是持有 AVFrame 的 `IUnknown`。
+const FRAME_KEEPALIVE_GUID: GUID = GUID::from_u128(0x2f6b8a41_7c3d_4e59_9b21_5d8e4a6c0f13);
+
 struct State {
     in_type: Option<IMFMediaType>,
+    /// 上一次成功设置的输入类型：`SetInputType(None)` 后如果又是同一类型，
+    /// 可以复用已经打开的解码器，不必在每次 seek 时重开 FFmpeg + D3D11。
+    cached_in_type: Option<IMFMediaType>,
     out_type: Option<IMFMediaType>,
     backend: Option<Box<dyn DecoderBackend>>,
     api: Option<Arc<Ffmpeg>>,
@@ -71,12 +78,21 @@ struct State {
     drop_mode: MF_QUALITY_DROP_MODE,
     rate: f32,
     produced: u64,
+    /// 管线给出的输出范围下界；预卷时用它决定丢帧/跳非参考帧
+    preroll_target: Option<i64>,
+    preroll_skip: bool,
+    seek_start: Option<Instant>,
+    first_input_after_flush: bool,
+    first_frame_after_flush: bool,
+    first_output_after_flush: bool,
+    after_flush_outputs: u64,
 }
 
 impl Default for State {
     fn default() -> Self {
         Self {
             in_type: None,
+            cached_in_type: None,
             out_type: None,
             backend: None,
             api: None,
@@ -103,6 +119,13 @@ impl Default for State {
             drop_mode: unsafe { std::mem::zeroed() },
             rate: 1.0,
             produced: 0,
+            preroll_target: None,
+            preroll_skip: false,
+            seek_start: None,
+            first_input_after_flush: true,
+            first_frame_after_flush: true,
+            first_output_after_flush: true,
+            after_flush_outputs: 0,
         }
     }
 }
@@ -177,11 +200,16 @@ fn ensure_backend(st: &mut State) -> WinResult<()> {
             api
         }
     };
-    // 默认不让 FFmpeg 直接使用 MF 的 D3D11 设备：在 NVIDIA 驱动上，两边共用
-    // immediate context 会在第 3 帧左右崩在用户态驱动里。改为 FFmpeg 自建
-    // D3D11VA 设备硬解，再下载到内存、上传到 MF 纹理；这是稳定路径。
-    // 如需做零拷贝实验，可设 HEVC4K_SHARED_HW=1。
-    let shared_hw = std::env::var_os("HEVC4K_SHARED_HW").is_some();
+    // 默认让 FFmpeg 直接使用 MF 的 D3D11 设备：解码纹理不出显存，4K resume
+    // 时省掉每帧 GPU→CPU→GPU 的搬运。之前 NVIDIA 上崩溃的根因是自写
+    // IMFDXGIBuffer 的生命周期/包装方式，已改为 MF 标准 DXGI buffer +
+    // 样本属性托管 AVFrame。若某些驱动仍有问题，可设 HEVC4K_SHARED_HW=0
+    // 退回“自建设备 + 下载到内存 + 上传”的兼容路径。
+    //
+    // x86 的 FFmpeg 构建目前过不了 `ctx->hw_device_ctx` 偏移自检，共享设备
+    // 会退回软解；32 位继续走“自建设备硬解 + 下载/上传”。
+    let shared_hw = cfg!(target_pointer_width = "64")
+        && std::env::var_os("HEVC4K_SHARED_HW").map_or(true, |v| v != "0");
     let (device, lock, keep) = if st.force_cpu || !shared_hw {
         (None, None, None)
     } else {
@@ -201,6 +229,13 @@ fn ensure_backend(st: &mut State) -> WinResult<()> {
     })?;
     hlog!("后端: {}", backend.describe());
     st.backend = Some(Box::new(backend));
+    let target = st.preroll_target;
+    if let Some(b) = st.backend.as_mut() {
+        b.set_drop_before(target);
+        if st.preroll_skip {
+            b.set_skip_nonref(true);
+        }
+    }
     Ok(())
 }
 
@@ -219,6 +254,16 @@ fn drain(st: &mut State, max: usize) {
         }
         match backend.receive() {
             Ok(Some(frame)) => {
+                if !st.first_frame_after_flush {
+                    st.first_frame_after_flush = true;
+                    if let Some(t0) = st.seek_start {
+                        hlog!(
+                            "seek: 首帧解码完成 +{}ms pts={}",
+                            t0.elapsed().as_millis(),
+                            frame.pts
+                        );
+                    }
+                }
                 if st.detected.is_none() {
                     st.detected = Some((frame.meta.p010, frame.meta.color));
                     hlog!(
@@ -323,18 +368,52 @@ fn sample_duration(st: &State) -> i64 {
     10_000_000i64 * den as i64 / num as i64
 }
 
+fn same_media_type(a: &IMFMediaType, b: &IMFMediaType) -> bool {
+    // IMFMediaType::IsEqual 返回哪些部分相等；四类都相等才算同一类型。
+    let flags = unsafe { a.IsEqual(b) }.unwrap_or(0);
+    flags & 0xF == 0xF
+}
+
+/// seek 预卷：目标前 1 秒开始恢复正常解码，目标前的输出帧由后端丢弃。
+fn apply_preroll(st: &mut State, pts: i64) {
+    let Some(target) = st.preroll_target else {
+        return;
+    };
+    let threshold = target.saturating_sub(10_000_000);
+    if st.preroll_skip {
+        if pts >= threshold {
+            st.preroll_skip = false;
+            if let Some(b) = st.backend.as_mut() {
+                b.set_skip_nonref(false);
+            }
+            hlog!("预卷结束：跳过非参考帧=false pts={pts} target={target}");
+        }
+    } else if pts < threshold {
+        st.preroll_skip = true;
+        if let Some(b) = st.backend.as_mut() {
+            b.set_skip_nonref(true);
+        }
+        hlog!("预卷开始：跳过非参考帧=true pts={pts} target={target}");
+    }
+}
+
 /// 造一个输出样本
 fn make_sample(st: &mut State, frame: Frame) -> WinResult<IMFSample> {
     let sample = unsafe { MFCreateSample()? };
     let meta = frame.meta;
+    let pts = frame.pts;
     match frame.data {
         FrameData::Cpu { data, .. } => {
             // 客户端在 DXGI 模式（给过 D3D manager）时，只接受显存样本。
             // FFmpeg 可能在 hwaccel 初始化失败后自己回退软解，这里把软解帧
             // 上传到自己创建的纹理上，保证下游拿到的是 IMFDXGIBuffer。
             if let Some(hw) = st.hw.clone() {
+                let t0 = Instant::now();
                 match upload_texture(&hw, &meta, &data) {
                     Ok(texture) => {
+                        if std::env::var_os("HEVC4K_PERF").is_some() {
+                            hlog!("perf upload pts={pts} {}us", t0.elapsed().as_micros());
+                        }
                         // 纹理由我们自己持有，交给 MF 的 DXGI buffer 即可；
                         // 不把简单上传路径也塞进自定义 buffer。
                         let buffer = unsafe {
@@ -359,15 +438,14 @@ fn make_sample(st: &mut State, frame: Frame) -> WinResult<IMFSample> {
             let texture = unsafe { ID3D11Texture2D::from_raw_borrowed(&texture) }
                 .ok_or_else(|| WinError::from_hresult(E_POINTER))?
                 .clone();
-            let buffer: IMFMediaBuffer = crate::dxgi::DxgiFrameBuffer::new(
-                texture,
-                slice,
-                meta.width,
-                meta.height,
-                Some(_hold),
-            )
-            .into();
+            let buffer = unsafe {
+                MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &texture, slice, false)
+            }?;
             unsafe { sample.AddBuffer(&buffer)? };
+            // 标准 DXGI buffer 不持有 FFmpeg 的 AVFrame；把帧池的引用
+            // 挂到样本上，样本释放前纹理不会被解码器复用。
+            let keep = crate::dxgi::FrameKeepAlive::new(_hold);
+            unsafe { sample.SetUnknown(&FRAME_KEEPALIVE_GUID, &keep)? };
         }
     }
     unsafe {
@@ -427,6 +505,26 @@ fn finish_output(
     pdwstatus: *mut u32,
 ) -> WinResult<()> {
     let sample = make_sample(st, frame)?;
+    st.after_flush_outputs += 1;
+    if !st.first_output_after_flush {
+        st.first_output_after_flush = true;
+        if let Some(t0) = st.seek_start {
+            hlog!(
+                "seek: 首个输出样本交给 MF +{}ms",
+                t0.elapsed().as_millis()
+            );
+        }
+    }
+    if std::env::var_os("HEVC4K_SEEK_TRACE").is_some() && st.after_flush_outputs <= 200 {
+        if let Some(t0) = st.seek_start {
+            let pts = unsafe { sample.GetSampleTime() }.unwrap_or(0);
+            hlog!(
+                "seek 输出#{} +{}ms pts={pts}",
+                st.after_flush_outputs,
+                t0.elapsed().as_millis()
+            );
+        }
+    }
     unsafe {
         std::ptr::write(
             &mut (*poutputsamples).pSample,
@@ -590,10 +688,19 @@ impl IMFTransform_Impl for DecoderMft_Impl {
         let mut st = self.lock();
         match ptype.as_ref() {
             None => {
-                st.in_type = None;
-                st.backend = None;
+                // 先保留旧类型和后端：MediaEngine 在 seek 时经常先 SetInputType(None)
+                // 再设置同一个类型；如果直接 drop，就会重开 FFmpeg/D3D11。
+                if let Some(old) = st.in_type.take() {
+                    st.cached_in_type = Some(old);
+                }
                 st.queue.clear();
+                st.pending.clear();
                 st.detected = None;
+                st.need_params = true;
+                st.preroll_skip = false;
+                if let Some(b) = st.backend.as_mut() {
+                    b.set_skip_nonref(false);
+                }
                 Ok(())
             }
             Some(mt) => {
@@ -627,6 +734,29 @@ impl IMFTransform_Impl for DecoderMft_Impl {
                     hlog!("拒绝输入类型: {why}");
                     ffi_err(MF_E_INVALIDMEDIATYPE)
                 })?;
+                let same = st
+                    .in_type
+                    .as_ref()
+                    .or(st.cached_in_type.as_ref())
+                    .is_some_and(|old| same_media_type(mt, old));
+                if same && st.backend.is_some() {
+                    st.in_type = Some(mt.clone());
+                    st.cached_in_type = Some(mt.clone());
+                    st.size_override = None;
+                    st.size_change_notified = None;
+                    st.need_params = true;
+                    st.logged_bytes = false;
+                    st.queue.clear();
+                    st.pending.clear();
+                    st.preroll_skip = false;
+                    let target = st.preroll_target;
+                    if let Some(b) = st.backend.as_mut() {
+                        b.set_skip_nonref(false);
+                        b.set_drop_before(target);
+                    }
+                    hlog!("SetInputType 相同，复用已打开的解码器");
+                    return Ok(());
+                }
                 st.frame_rate = types::read_frame_rate(mt);
                 st.par = types::read_par(mt);
                 st.input_color = types::color_from_input(mt);
@@ -645,8 +775,12 @@ impl IMFTransform_Impl for DecoderMft_Impl {
                 st.logged_bytes = false;
                 st.force_cpu = false;
                 st.in_type = Some(mt.clone());
+                st.cached_in_type = Some(mt.clone());
                 st.backend = None;
+                st.preroll_target = None;
+                st.preroll_skip = false;
                 st.queue.clear();
+                st.pending.clear();
                 st.detected = None;
                 hlog!(
                     "SetInputType {} {}x{} @{}/{}",
@@ -730,7 +864,22 @@ impl IMFTransform_Impl for DecoderMft_Impl {
         }
     }
 
-    fn SetOutputBounds(&self, _hnslowerbound: i64, _hnsupperbound: i64) -> WinResult<()> {
+    fn SetOutputBounds(&self, hnslowerbound: i64, hnsupperbound: i64) -> WinResult<()> {
+        let mut st = self.lock();
+        let target = (hnslowerbound > 0).then_some(hnslowerbound);
+        if st.preroll_target != target {
+            hlog!(
+                "SetOutputBounds lower={hnslowerbound} upper={hnsupperbound} → 预卷目标={target:?}"
+            );
+            st.preroll_target = target;
+            st.preroll_skip = false;
+            if let Some(b) = st.backend.as_mut() {
+                b.set_skip_nonref(false);
+                b.set_drop_before(target);
+            }
+        } else {
+            hlog!("SetOutputBounds lower={hnslowerbound} upper={hnsupperbound}（未变化）");
+        }
         Ok(())
     }
 
@@ -743,11 +892,8 @@ impl IMFTransform_Impl for DecoderMft_Impl {
     }
 
     fn ProcessMessage(&self, emessage: MFT_MESSAGE_TYPE, ulparam: usize) -> WinResult<()> {
-        // 只记三条有实际含义的消息，其它（NOTIFY_*/END_OF_STREAM）每帧都来，不刷日志
-        if emessage == MFT_MESSAGE_COMMAND_FLUSH
-            || emessage == MFT_MESSAGE_COMMAND_DRAIN
-            || emessage == MFT_MESSAGE_SET_D3D_MANAGER
-        {
+        // NOTIFY_* 每帧都来，不刷日志；其余命令（FLUSH/DRAIN/MARKER…）都记。
+        if emessage.0 < 0x1000_0000 {
             hlog!("ProcessMessage {:?} param={:#x}", emessage.0, ulparam);
         }
         let mut st = self.lock();
@@ -756,13 +902,22 @@ impl IMFTransform_Impl for DecoderMft_Impl {
         }
         if emessage == MFT_MESSAGE_COMMAND_FLUSH {
             hlog!("ProcessMessage FLUSH");
+            let target = st.preroll_target;
             if let Some(b) = st.backend.as_mut() {
                 b.flush();
+                b.set_skip_nonref(false);
+                b.set_drop_before(target);
             }
             st.queue.clear();
             st.pending.clear();
             st.draining = false;
             st.need_params = true;
+            st.preroll_skip = false;
+            st.seek_start = Some(Instant::now());
+            st.first_input_after_flush = false;
+            st.first_frame_after_flush = false;
+            st.first_output_after_flush = false;
+            st.after_flush_outputs = 0;
             return Ok(());
         }
         if emessage == MFT_MESSAGE_COMMAND_DRAIN {
@@ -839,6 +994,17 @@ impl IMFTransform_Impl for DecoderMft_Impl {
         }
         let len = raw.len();
         let pts = unsafe { sample.GetSampleTime() }.unwrap_or(0);
+
+        if !st.first_input_after_flush {
+            st.first_input_after_flush = true;
+            if let Some(t0) = st.seek_start {
+                hlog!(
+                    "seek: 首个输入包 +{}ms pts={pts}",
+                    t0.elapsed().as_millis()
+                );
+            }
+        }
+
         if len == 0 {
             return Ok(());
         }
@@ -885,6 +1051,7 @@ impl IMFTransform_Impl for DecoderMft_Impl {
         hlog!("送包 {} 字节 vcl={has_vcl} pts={pts}", packet.len());
         let take_params = st.need_params;
         let result = ensure_backend(&mut st).and_then(|_| {
+            apply_preroll(&mut st, pts);
             st.backend
                 .as_mut()
                 .expect("backend 已创建")
@@ -1041,6 +1208,13 @@ fn set_d3d_manager(st: &mut State, ulparam: usize) -> WinResult<()> {
         return Err(ffi_err(E_NOINTERFACE));
     }
     let device: ID3D11Device = unsafe { ID3D11Device::from_raw(device) };
+    let same = st.hw.as_ref().is_some_and(|hw| {
+        hw.manager.as_raw() == raw && hw.device.as_raw() == device.as_raw()
+    });
+    if same {
+        hlog!("SET_D3D_MANAGER 相同，复用已打开的解码器");
+        return Ok(());
+    }
     hlog!("拿到 D3D11 设备，下一帧起尝试硬解");
 
     // 换设备前先把旧后端与挂着的纹理释放干净
@@ -1384,11 +1558,13 @@ impl IMFRealTimeClient_Impl for DecoderMft_Impl {
 
 impl IMFQualityAdvise_Impl for DecoderMft_Impl {
     fn SetDropMode(&self, edropmode: MF_QUALITY_DROP_MODE) -> WinResult<()> {
+        hlog!("QualityAdvise SetDropMode={}", edropmode.0);
         self.lock().drop_mode = edropmode;
         Ok(())
     }
 
     fn SetQualityLevel(&self, equalitylevel: MF_QUALITY_LEVEL) -> WinResult<()> {
+        hlog!("QualityAdvise SetQualityLevel={}", equalitylevel.0);
         self.lock().quality = equalitylevel;
         Ok(())
     }
@@ -1401,7 +1577,8 @@ impl IMFQualityAdvise_Impl for DecoderMft_Impl {
         Ok(self.lock().quality)
     }
 
-    fn DropTime(&self, _hnsamounttodrop: i64) -> WinResult<()> {
+    fn DropTime(&self, hnsamounttodrop: i64) -> WinResult<()> {
+        hlog!("QualityAdvise DropTime={hnsamounttodrop}");
         // 从队头丢一帧（MF 要求"丢帧追赶"时）
         let mut st = self.lock();
         if st.queue.len() > 1 {

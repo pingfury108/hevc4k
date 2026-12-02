@@ -4,6 +4,7 @@
 //! 内部状态的途径。默认关闭，避免影响正常用户。
 
 use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 fn log_path() -> Option<&'static std::path::PathBuf> {
     static PATH: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
@@ -28,12 +29,16 @@ pub fn enabled() -> bool {
 pub fn write_line(msg: &str) {
     use std::io::Write;
     let Some(path) = log_path() else { return };
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
     {
-        let _ = writeln!(f, "{msg}");
+        let _ = writeln!(f, "[{ms}] {msg}");
     }
 }
 

@@ -103,6 +103,9 @@ cd dist
 | `HEVC4K_LOG=1` | 打开诊断日志（`%TEMP%\hevc4k.log`） |
 | `HEVC4K_FORCE_CPU=1` | 忽略客户端的 D3D 设备、也不自建硬件设备，强制软解 |
 | `HEVC4K_DISABLE_HW=1` | 保留设备但不用硬解 |
+| `HEVC4K_SHARED_HW=0` | 关闭零拷贝（仅 64 位默认开启），退回“自建 D3D11VA 设备 + 下载内存 + 上传纹理”（兼容模式） |
+| `HEVC4K_PERF=1` | 记录每帧下载/重排/上传耗时（配合 `HEVC4K_LOG=1`） |
+| `HEVC4K_SEEK_TRACE=1` | 记录 seek 后前 200 个输出帧的时间戳（配合 `HEVC4K_LOG=1`） |
 | `HEVC4K_FFMPEG_DIR=<dir>` | 指定 FFmpeg DLL 目录（默认取 DLL 自身所在目录） |
 | `HEVC4K_BIND=decoder\|shader` | 调试 D3D11VA 纹理 BindFlags（默认 `shader`） |
 

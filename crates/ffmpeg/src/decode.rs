@@ -331,6 +331,17 @@ impl Decoder {
         }
     }
 
+    /// 预卷时跳过非参考帧。`AVDISCARD_NONREF = 8`，`AVDISCARD_DEFAULT = 0`。
+    /// 这是解码器级跳过，非参考帧不会产生输出，也不会进入后面的下载/上传。
+    pub fn set_skip_frame(&mut self, skip: bool) {
+        let key = CString::new("skip_frame").unwrap();
+        let value = if skip { 8 } else { 0 };
+        let rc = unsafe {
+            (self.api.av_opt_set_int)(self.ctx as *mut c_void, key.as_ptr(), value, 0)
+        };
+        crate::hlog!("skip_frame={value} rc={rc}");
+    }
+
     /// 喂一个 Annex B access unit。`pts` 用 MF 的 100ns 单位直接透传，
     /// FFmpeg 会原样放回 `AVFrame::pts`，所以不需要 time_base。
     pub fn send(&mut self, data: &[u8], pts: i64) -> Result<(), DecodeError> {
